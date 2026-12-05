@@ -1,0 +1,5 @@
+.r2-credentials
+.env
+.firebase-db-secret
+node_modules/
+crawl-out/

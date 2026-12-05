@@ -1,0 +1,39 @@
+name: Family Sharing watch
+
+# Finds accounts playing AoE2 on a borrowed (Steam Family Sharing) copy and
+# publishes confirmed pairs to family/links.json. See scripts/family_watch.mjs.
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run (no R2 writes)'
+        type: boolean
+        default: false
+
+# One at a time: two overlapping runs would overwrite each other's state.
+concurrency:
+  group: family
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Watch
+        env:
+          STEAM_API_KEY: ${{ secrets.STEAM_API_KEY }}
+          R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: node scripts/family_watch.mjs ${{ inputs.dry_run && '--dry-run' || '' }}

@@ -1,0 +1,52 @@
+name: Heavy-player match pass
+
+# Re-pulls the matches of players who play a lot (6+ ranked games of a type in
+# a day), because Relic only returns the last 10 per type. Times avoid the
+# site's daily collection (04:00 UTC + ~1 h) so the two never write the same
+# day file at once.
+on:
+  schedule:
+    - cron: '30 0,8,12,16,20 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run (no R2 writes)'
+        type: boolean
+        default: false
+
+concurrency:
+  group: heavy
+  cancel-in-progress: false
+
+permissions:
+  contents: write   # only for the keep-alive commit below
+
+jobs:
+  heavy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Pull heavy players
+        env:
+          R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: node scripts/collect_heavy.mjs ${{ inputs.dry_run && '--dry-run' || '' }}
+      # GitHub switches off scheduled workflows in a public repo after 60 days
+      # without a commit. One tiny commit a month keeps them on.
+      - name: Keep schedules alive
+        run: |
+          last=$(git log -1 --format=%ct)
+          if [ $(( $(date +%s) - last )) -gt $(( 30 * 86400 )) ]; then
+            git config user.name "github-actions"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            date -u +%F > .keepalive
+            git add .keepalive
+            git commit -m "keep schedules alive"
+            git push
+          fi
