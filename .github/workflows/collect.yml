@@ -1,12 +1,13 @@
-name: Heavy-player match pass
+name: Match collection (every 3 hours)
 
-# Re-pulls the matches of players who play a lot (6+ ranked games of a type in
-# a day), because Relic only returns the last 10 per type. Times avoid the
-# site's daily collection (04:00 UTC + ~1 h) so the two never write the same
-# day file at once.
+# Everyone's ranked games, all day: crawl both ladders (who played, how many
+# games), pull what they owe from Relic, file civ stats, top up each player's
+# saved match history. Relic keeps only a player's last 10 games per type, so
+# the more often this runs the fewer games a heavy player loses. Free minutes
+# because the repo is public. See scripts/collect_matches.mjs.
 on:
   schedule:
-    - cron: '30 0,8,12,16,20 * * *'
+    - cron: '20 */3 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -15,28 +16,33 @@ on:
         default: false
 
 concurrency:
-  group: heavy
+  group: collect
   cancel-in-progress: false
 
 permissions:
   contents: write   # only for the keep-alive commit below
 
 jobs:
-  heavy:
+  collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 80
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Pull heavy players
+      - name: Crawl 1v1 ladder
+        run: node scripts/crawl_ladder.mjs 3
+      - name: Crawl team ladder
+        if: always()
+        run: node scripts/crawl_ladder.mjs 4
+      - name: Collect matches
         env:
           R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: node scripts/collect_heavy.mjs ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: node scripts/collect_matches.mjs ${{ inputs.dry_run && '--dry-run' || '' }}
       # GitHub switches off scheduled workflows in a public repo after 60 days
       # without a commit. One tiny commit a month keeps them on.
       - name: Keep schedules alive
