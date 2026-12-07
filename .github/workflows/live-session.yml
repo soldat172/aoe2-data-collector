@@ -1,0 +1,36 @@
+name: Live games session
+
+# Keeps the live-games Cloudflare Worker's Relic session alive. See
+# scripts/live_session.mjs: most runs only GET the Worker's status and exit;
+# a Steam login happens only when the session has expired (at most every 30 min,
+# with a 6 h back-off after a failure). Public repo = standard runners are free.
+# No caches or artifacts (those are billed storage).
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: live-session
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  session:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install steam-user (pinned, no cache)
+        run: npm install --no-save --no-audit --no-fund steam-user@5.3.0
+      - name: Refresh session if needed
+        env:
+          STEAM_REFRESH_TOKEN: ${{ secrets.STEAM_REFRESH_TOKEN }}
+          LIVE_WORKER_URL: ${{ secrets.LIVE_WORKER_URL }}
+          LIVE_PUSH_SECRET: ${{ secrets.LIVE_PUSH_SECRET }}
+        run: node scripts/live_session.mjs
