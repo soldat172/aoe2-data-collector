@@ -22,7 +22,8 @@
 //    most-games-owed first, so if the safety-net time budget is ever hit,
 //    those left are the least likely to overflow Relic's window by tomorrow.
 // 3. Civ stats: every ranked RM 1v1 / team match is stored once (deduped by
-//    match id) in civstats/days/{YYYY-MM-DD}.json by its UTC start day, then
+//    match id, with its map as `mp` since 2026-12-08 — per-map stats go in the
+//    summary's `maps`) in civstats/days/{YYYY-MM-DD}.json by its UTC start day, then
 //    civstats/summary.json is rebuilt from the last 30 days. The page's Civ
 //    Stats tab reads only summary.json.
 // 4. History top-up: merges each player's new ranked games — from every match
@@ -48,6 +49,7 @@ import { gzipSync } from 'node:zlib';
 import path from 'node:path';
 import { r2Get, r2Put, r2Delete, r2List, pool } from './_lib/r2.mjs';
 import { rowFor, matchDetail, namesFrom, mergeRows, encodeArchive, ARCHIVE_HEADERS, MATCHTYPE_TO_LB } from '../lib/history-rows.mjs';
+import { mapFromOptions } from '../lib/match-map.mjs';
 
 const RELIC_BASE = 'https://aoe-api.worldsedgelink.com';
 const ACTIVE_WINDOW_H = 26;      // for players with no saved total
@@ -196,9 +198,19 @@ function absorb(m, names) {
   const mode = RM_TYPES[m.matchtype_id];
   if (!mode || !m.startgametime || nowS - m.startgametime > MAX_MATCH_AGE_DAYS * 86400) return;
   if (!mem.some(x => x.outcome === 1)) return; // unscored/abandoned
+  // Map (since 2026-12-08): `mp` is the name decoded from the match's own
+  // options blob — the only source map stats count. Relic's `mapname` is
+  // wrong for over half of matches, so it is never used as the map. About a
+  // fifth of ranked games don't decode (options map id 11026 or 0, measured
+  // 2026-12-08 — mostly Arabia / Arabian Desert by their mapname); those keep
+  // the raw `mapname` as `mn` so they can be sorted out later, and stay out
+  // of the stats until then.
+  const mp = mapFromOptions(m.options);
+  const mn = !mp && typeof m.mapname === 'string' ? m.mapname.slice(0, 40) : null;
   matchesById.set(m.id, {
     t: m.startgametime, mt: m.matchtype_id,
     p: mem.map(x => [x.civilization_id, x.teamid, x.outcome === 1 ? 1 : 0, x.oldrating ?? null]),
+    ...(mp ? { mp } : mn ? { mn } : {}),
   });
 }
 // Covered = every owed game already seen. Unknown players can't be: only
@@ -281,6 +293,12 @@ function emptyWindow() {
   for (const mode of ['1v1', 'team']) { w[mode] = { all: civs() }; for (const [b] of BANDS) w[mode][b] = civs(); }
   w.vs = {}; // 1v1 matchups, all bands: "civ:opp" -> [games, wins]
   w.bandMatches = { '1v1': {}, team: {} };
+  // Map stats (since 2026-12-08), all bands: per mode, map name ->
+  // { g: games, c: { civ: [picks, wins, nonMirrorGames, nonMirrorWins] } }.
+  // mapMatches counts the games with a known map, so a window that started
+  // before maps were stored can say how much of it they cover.
+  w.maps = { '1v1': {}, team: {} };
+  w.mapMatches = { '1v1': 0, team: 0 };
   return w;
 }
 function addPick(tbl, civ, win, mirror) {
@@ -302,6 +320,12 @@ function addMatch(w, m) {
     w.picks[mode]++;
     addPick(w[mode].all, civ, win, mirror);
     if (band) addPick(w[mode][band], civ, win, mirror);
+  }
+  if (m.mp) {
+    w.mapMatches[mode]++;
+    const e = w.maps[mode][m.mp] || (w.maps[mode][m.mp] = { g: 0, c: {} });
+    e.g++;
+    for (const [civ, , win] of m.p) addPick(e.c, civ, win, mirror);
   }
   if (mode === '1v1' && m.p.length === 2 && !mirror) {
     for (const [a, b] of [[m.p[0], m.p[1]], [m.p[1], m.p[0]]]) {
@@ -328,6 +352,8 @@ for (const n of SUMMARY_DAYS) {
 }
 const summary = { v: 1, generatedAt: Date.now(), bands: BANDS.map(([k, lo, hi]) => ({ k, lo, hi: hi >= 1e9 ? null : hi })), windows };
 console.log(`Summary: 7d ${windows['7d'].matches['1v1']} 1v1 + ${windows['7d'].matches.team} team matches over ${windows['7d'].days} days; 30d ${windows['30d'].matches['1v1']} + ${windows['30d'].matches.team} over ${windows['30d'].days} days`);
+{ const k = [...matchesById.values()].filter(m => m.mp).length;
+  console.log(`Maps: ${k}/${matchesById.size} of this run's matches have a decoded map; 30d window: ${windows['30d'].mapMatches['1v1']} 1v1 + ${windows['30d'].mapMatches.team} team with a map, ${Object.keys(windows['30d'].maps['1v1']).length} 1v1 maps`); }
 if (!DRY) await r2Put('civstats/summary.json', gz(summary), JSON_GZ(1800));
 
 // Old day files
