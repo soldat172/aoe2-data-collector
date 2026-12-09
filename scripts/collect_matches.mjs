@@ -48,7 +48,7 @@ import { readFileSync, writeFileSync, existsSync, statSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
 import path from 'node:path';
 import { r2Get, r2Put, r2Delete, r2List, pool } from './_lib/r2.mjs';
-import { rowFor, matchDetail, namesFrom, mergeRows, encodeArchive, ARCHIVE_HEADERS, MATCHTYPE_TO_LB } from '../lib/history-rows.mjs';
+import { rowFor, matchDetail, namesFrom, mergeRows, encodeArchive, ARCHIVE_HEADERS, MATCHTYPE_TO_LB, compactMatch, rowFromCompact } from '../lib/history-rows.mjs';
 import { mapFromOptions } from '../lib/match-map.mjs';
 
 const RELIC_BASE = 'https://aoe-api.worldsedgelink.com';
@@ -68,14 +68,24 @@ const ARCHIVE_CONCURRENCY = 32;
 const KEEP_DAYS = 35;            // day files older than this are deleted
 const SUMMARY_DAYS = [7, 30];
 const MAX_MATCH_AGE_DAYS = 7;    // a straggler older than this isn't filed into a day file
-// Write budget (R2 free tier: 1M Class A writes/month). The search index
-// already re-uploads ~9.2K shards a day (~277K/month), so history top-ups get
-// at most MAX_HISTORY_WRITES per run (~450K/month), most-at-risk first.
-// WRITE_MIN_NEW < 10 keeps any player from losing games to Relic's
-// 10-per-matchtype window; a player under it is saved within WRITE_MAX_AGE_H.
-const WRITE_MIN_NEW = 6;
-const WRITE_MAX_AGE_H = 72;
-const MAX_HISTORY_WRITES = parseInt(process.env.COLLECT_MAX_WRITES, 10) || 2500; // per run; runs are every 3h, ~8/day
+// Write budget (R2 free tier: 1M Class A writes/month; the rest of the site
+// uses ~15K/day, the search index ~9.2K of it). History writes get
+// HISTORY_WRITES_PER_DAY, shared out over the day's remaining runs.
+//
+// Pending store (2026-12-09): every ranked game seen but not yet in the
+// player's archive is kept in PENDING_KEY (compact matches + per-player match
+// ids) until it is written, so the write rule no longer has to beat Relic's
+// 10-per-type window: a player is saved once WRITE_MIN_NEW games are waiting,
+// the oldest has waited WRITE_MAX_AGE_H, or they have no archive yet — and
+// someone over the daily cap just waits, losing nothing. The same file keeps
+// each player's newest saved start time (`s`), so a run only reads the
+// archives it writes (plus each player's first time), not ~90K a run.
+const WRITE_MIN_NEW = 10;
+const WRITE_MAX_AGE_H = 120;
+const HISTORY_WRITES_PER_DAY = parseInt(process.env.COLLECT_WRITES_PER_DAY, 10) || 14000;
+const RUNS_PER_DAY = parseInt(process.env.COLLECT_RUNS_PER_DAY, 10) || 24; // only for the first run's share; after that, time since the last run
+const FIRST_READS_PER_RUN = parseInt(process.env.COLLECT_FIRST_READS, 10) || 40000; // players never read before (one-time per player)
+const PENDING_KEY = 'civstats/state/pending.json';
 const RM_TYPES = { 6: '1v1', 7: 'team', 8: 'team', 9: 'team' };
 const TYPE_LADDER = { 6: 3, 7: 4, 8: 4, 9: 4 }; // which crawl total a ranked RM match counts toward
 const STATE_KEY = 'civstats/state/totals.json';
@@ -168,7 +178,8 @@ async function relicBatch(ids) {
 }
 
 const matchesById = new Map();   // civ stats, deduped
-const rowsByPid = new Map();     // pid -> Map(g -> row), from every ranked match the player appears in
+const rowsByPid = new Map();     // pid -> Map(match id -> start t), every ranked match the player appears in
+const compactById = new Map();   // match id -> compactMatch (history rows are rebuilt from these)
 const seen = new Map();          // target pid -> {3: Set, 4: Set} of ranked RM match ids finished after `since`
 const pulled = new Set();
 const seenIds = new Set();
@@ -180,13 +191,12 @@ function absorb(m, names) {
     let detail = null; // the match's card details, built once and shared by every member's row
     for (const x of mem) {
       const pid = x.profile_id;
-      if (!NO_HISTORY && crawl.has(pid)) {
-        const row = rowFor(m, pid, names, detail || (detail = matchDetail(m, names)));
-        if (row) {
-          const rows = rowsByPid.get(pid) || new Map();
-          rows.set(String(row.g), row);
-          rowsByPid.set(pid, rows);
-        }
+      if (!NO_HISTORY && crawl.has(pid) && x.newrating != null) {
+        detail ||= matchDetail(m, names);
+        if (!compactById.has(m.id)) compactById.set(m.id, compactMatch(m, names, detail));
+        const rows = rowsByPid.get(pid) || new Map();
+        rows.set(String(m.id), m.startgametime);
+        rowsByPid.set(pid, rows);
       }
       const tgt = targets.get(pid), lad = TYPE_LADDER[m.matchtype_id];
       if (tgt && lad && (m.completiontime || 0) > tgt.since) {
@@ -202,11 +212,11 @@ function absorb(m, names) {
   if (!mem.some(x => x.outcome === 1)) return; // unscored/abandoned
   // Map (since 2026-12-08): `mp` is the name decoded from the match's own
   // options blob — the only source map stats count. Relic's `mapname` is
-  // wrong for over half of matches, so it is never used as the map. About a
-  // fifth of ranked games don't decode (options map id 11026 or 0, measured
-  // 2026-12-08 — mostly Arabia / Arabian Desert by their mapname); those keep
-  // the raw `mapname` as `mn` so they can be sorted out later, and stay out
-  // of the stats until then.
+  // wrong for over half of matches, so it is never used as the map. Until
+  // 2026-12-09 ~10% didn't decode: id 11026 is Arabian Desert (a newer map,
+  // now in MAP_STRINGS; its games' Relic mapname said Arabia, Cliffbound…).
+  // Id 0 is only seen on 2020-2023 games. What still doesn't decode keeps the
+  // raw `mapname` as `mn` and stays out of map stats.
   const mp = mapFromOptions(m.options);
   const mn = !mp && typeof m.mapname === 'string' ? m.mapname.slice(0, 40) : null;
   matchesById.set(m.id, {
@@ -392,56 +402,102 @@ if (!DRY) await r2Put('civstats/steps.json', gz(steps), JSON_GZ(1800));
 if (!DRY) for (const d of existingDays) if (ageDays(d) > KEEP_DAYS) { await r2Delete(dayKey(d)); console.log(`  removed old ${d}`); }
 
 // ── 4. History top-up ─────────────────────────────────────────────────────
-const pending = new Set(); // players whose games aren't saved yet: owed again next run
+// pending.json: {v, m: {matchId: compact}, w: {pid: [matchId…]} (games seen,
+// not yet in the archive), s: {pid: newest saved start t | 0 = no archive},
+// b: {d: day, n: history writes that UTC day}}.
+let historySaved = true; // false: the pending store couldn't be saved, so totals mustn't advance
+const notSafe = new Set(); // players whose games this run could not be put in the store
 if (!NO_HISTORY) {
-  let read = 0, wrote = 0, skippedNothingNew = 0, deferred = 0, failed = 0, rowsAdded = 0, overCap = 0;
-  const entries = [...rowsByPid].map(([pid, rows]) => [pid, [...rows.values()]]);
-  // Pass 1 (reads only): work out who needs a write.
+  const PEND_FILE = process.env.COLLECT_PENDING_FILE; // testing: local file instead of R2
+  const pr = PEND_FILE ? { body: existsSync(PEND_FILE) ? readFileSync(PEND_FILE) : null } : await r2Get(PENDING_KEY);
+  const P = pr.body ? JSON.parse(pr.body) : { v: 1, m: {}, w: {}, s: {}, b: null };
+  P.m ||= {}; P.w ||= {}; P.s ||= {};
+  const today = dayOf(nowS);
+  if (P.b?.d !== today) P.b = { d: today, n: 0 };
+  let read = 0, firstReads = 0, wrote = 0, failed = 0, rowsAdded = 0, waiting = 0, overCap = 0, added = 0;
+
+  // a) Players never read before: learn what their archive holds (once each),
+  //    BEFORE storing anything for them — otherwise every recent game they
+  //    already have would go into the store. Over the cap (or a failed read):
+  //    nothing stored, and they stay owed (notSafe) so next run pulls them again.
+  const have = new Map(); // pid -> Set of match ids in the archive (this run's first reads only)
+  const unknown = [...rowsByPid.keys()].filter(pid => P.s[pid] == null);
+  await pool(unknown.slice(0, FIRST_READS_PER_RUN), ARCHIVE_CONCURRENCY, async pid => {
+    try {
+      const cur = await r2Get(`profiles/${pid}.json`);
+      read++; firstReads++;
+      if (!cur.body) { P.s[pid] = 0; have.set(pid, new Set()); return; }
+      const parsed = JSON.parse(cur.body);
+      if (!parsed || !Array.isArray(parsed.matches)) { failed++; return; }
+      have.set(pid, new Set(parsed.matches.map(r => String(r.g))));
+      P.s[pid] = parsed.matches.reduce((a, r) => Math.max(a, r.t || 0), 0);
+    } catch (e) { failed++; if (failed <= 5) console.error(`  history ${pid}: ${e.message}`); }
+  });
+
+  // b) This run's games go into the store, minus what's known saved.
+  for (const [pid, games] of rowsByPid) {
+    const saved = P.s[pid];
+    if (saved == null) { notSafe.add(pid); continue; } // not read yet: owed again next run
+    const h = have.get(pid);
+    const w = new Set(P.w[pid] || []);
+    for (const [id, t] of games) {
+      if (h ? h.has(id) : (saved > 0 && t <= saved)) continue; // already in the archive
+      if (w.has(id)) continue;
+      w.add(id); added++;
+      if (!P.m[id]) P.m[id] = compactById.get(Number(id));
+    }
+    if (w.size) P.w[pid] = [...w];
+  }
+
+  // c) Who is due, most at risk first: no archive, then oldest waiting game.
   const due = [];
-  await pool(entries, ARCHIVE_CONCURRENCY, async ([pid, live]) => {
+  for (const [pid, ids] of Object.entries(P.w)) {
+    if (P.s[pid] == null) { waiting++; continue; } // not read yet (first-read cap): next run
+    const oldest = Math.min(...ids.map(id => P.m[id]?.t || nowS));
+    const ageH = (nowS - oldest) / 3600;
+    if (P.s[pid] === 0 || ids.length >= WRITE_MIN_NEW || ageH >= WRITE_MAX_AGE_H) due.push({ pid, noArchive: P.s[pid] === 0, ageH, n: ids.length });
+    else waiting++;
+  }
+  due.sort((a, b) => (b.noArchive - a.noArchive) || (b.ageH - a.ageH));
+  // This run's share of the daily budget: the hours since the last run's
+  // worth of it (so 24 hourly runs or 2 late ones spend about the same), never
+  // more than what's left today.
+  const sinceH = P.lastRunAt ? Math.min(24, Math.max(0.5, (nowS - P.lastRunAt) / 3600)) : 24 / RUNS_PER_DAY;
+  const allowance = Math.max(0, Math.min(HISTORY_WRITES_PER_DAY - P.b.n, Math.ceil(HISTORY_WRITES_PER_DAY * sinceH / 24)));
+  if (!DRY || PEND_FILE) P.lastRunAt = nowS;
+  overCap = Math.max(0, due.length - allowance);
+
+  // d) Write: read-merge-write, never shrinks (rule 7).
+  await pool(due.slice(0, allowance), ARCHIVE_CONCURRENCY, async ({ pid }) => {
     try {
       const cur = await r2Get(`profiles/${pid}.json`);
       read++;
-      let existing = [];
-      if (cur.body) {
-        const parsed = JSON.parse(cur.body);
-        if (!parsed || !Array.isArray(parsed.matches)) { failed++; pending.add(pid); return; } // never overwrite something we can't read
-        existing = parsed.matches;
-      }
-      const have = new Set(existing.map(r => String(r.g)));
-      const fresh = live.filter(r => !have.has(String(r.g)));
-      if (!fresh.length) { skippedNothingNew++; return; }
-      const oldestFreshAgeH = (nowS - Math.min(...fresh.map(r => r.t))) / 3600;
-      if (cur.body && fresh.length < WRITE_MIN_NEW && oldestFreshAgeH < WRITE_MAX_AGE_H) { deferred++; pending.add(pid); return; }
-      due.push({ pid, n: fresh.length }); // just a count: holding every archive in memory would not fit
-    } catch (e) {
-      failed++; pending.add(pid);
-      if (failed <= 5) console.error(`  history ${pid}: ${e.message}`);
-    }
-  });
-  // Pass 2: write, most unsaved games first, up to the per-run cap. Anyone
-  // over the cap keeps their games in Relic's window and is retried tomorrow.
-  due.sort((a, b) => b.n - a.n);
-  overCap = Math.max(0, due.length - MAX_HISTORY_WRITES);
-  for (const { pid } of due.slice(MAX_HISTORY_WRITES)) pending.add(pid);
-  await pool(due.slice(0, MAX_HISTORY_WRITES), ARCHIVE_CONCURRENCY, async ({ pid }) => {
-    try {
-      // Re-read right before writing (reads are cheap; also narrows the
-      // window for a concurrent relic-history-update write to be lost).
-      const cur = await r2Get(`profiles/${pid}.json`);
       const parsed = cur.body ? JSON.parse(cur.body) : { matches: [] };
-      if (!parsed || !Array.isArray(parsed.matches)) { failed++; pending.add(pid); return; }
+      if (!parsed || !Array.isArray(parsed.matches)) { failed++; return; }
       const existing = parsed.matches;
-      const merged = mergeRows(existing, [...rowsByPid.get(pid).values()]);
-      if (merged.length < existing.length) { failed++; pending.add(pid); return; }
-      if (!DRY) await r2Put(`profiles/${pid}.json`, encodeArchive(pid, merged), ARCHIVE_HEADERS);
-      wrote++; rowsAdded += merged.length - existing.length;
-    } catch (e) {
-      failed++; pending.add(pid);
-      if (failed <= 5) console.error(`  history ${pid}: ${e.message}`);
-    }
+      const rows = P.w[pid].map(id => P.m[id] && rowFromCompact(P.m[id], id, +pid)).filter(Boolean);
+      const merged = mergeRows(existing, rows);
+      if (merged.length < existing.length) { failed++; return; }
+      if (!DRY) await r2Put(`profiles/${pid}.json`, encodeArchive(+pid, merged), ARCHIVE_HEADERS);
+      wrote++; P.b.n++; rowsAdded += merged.length - existing.length;
+      P.s[pid] = merged.reduce((a, r) => Math.max(a, r.t || 0), 0);
+      delete P.w[pid];
+    } catch (e) { failed++; if (failed <= 5) console.error(`  history ${pid}: ${e.message}`); }
   });
-  console.log(`History: ${read} read, ${wrote} ${DRY ? 'would be written' : 'written'} (+${rowsAdded} games), ${deferred} deferred, ${overCap} over today's cap of ${MAX_HISTORY_WRITES}, ${skippedNothingNew} already up to date, ${failed} failed`);
+
+  // e) Keep only matches someone still waits for; save the store.
+  const keep = new Set();
+  for (const ids of Object.values(P.w)) for (const id of ids) keep.add(String(id));
+  for (const id of Object.keys(P.m)) if (!keep.has(id)) delete P.m[id];
+  const waitGames = [...keep].length;
+  console.log(`History: ${added} new games into the store (${notSafe.size} players not read yet, owed again); ${read} archives read (${firstReads} first-time), ${wrote} ${DRY ? 'would be written' : 'written'} (+${rowsAdded} games, ${P.b.n}/${HISTORY_WRITES_PER_DAY} today), ${overCap} due but over this run's share (${allowance}), ${waiting} waiting for more games; store holds ${Object.keys(P.w).length} players / ${waitGames} games; ${failed} failed`);
+  const body = gz(P);
+  console.log(`  pending store ${(body.length / 1048576).toFixed(1)} MB gz`);
+  if (PEND_FILE) writeFileSync(PEND_FILE, JSON.stringify(P));
+  else if (!DRY) {
+    try { await r2Put(PENDING_KEY, body, JSON_GZ(0)); }
+    catch (e) { historySaved = false; console.error(`Pending store not saved (${e.message}) — totals left as they were.`); }
+  }
 }
 // ── 5. Totals for next run ────────────────────────────────────────────────
 // Advance a player only once their games are collected AND saved. Anyone
@@ -449,12 +505,14 @@ if (!NO_HISTORY) {
 // new ones. A player with no old entry whose games are pending gets one
 // that still owes what was found, so they aren't forgotten.
 if (NO_HISTORY) console.log('Totals not saved (--no-history: games were not written to archives).');
+else if (!historySaved) console.log('Totals not saved: the pending store failed, so games seen this run must be owed again.');
 else {
   const next = {};
   let advanced = 0, held = 0;
   for (const [pid, e] of crawl) {
     const t = targets.get(pid), p = prev[pid];
-    const done = !t || (collected.has(pid) && !pending.has(pid));
+    // Collected = every owed game is in the archive or the pending store, so it's safe.
+    const done = !t || (collected.has(pid) && !notSafe.has(pid));
     // A ladder missing from today's crawl (its step failed) keeps yesterday's total.
     if (done) { next[pid] = [e.t[3] ?? p?.[0] ?? null, e.t[4] ?? p?.[1] ?? null, crawlAt]; if (t) advanced++; continue; }
     held++;

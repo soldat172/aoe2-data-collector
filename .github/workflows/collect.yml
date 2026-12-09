@@ -1,4 +1,4 @@
-name: Match collection (every 3 hours)
+name: Match collection (hourly)
 
 # Everyone's ranked games, all day: crawl both ladders (who played, how many
 # games), pull what they owe from Relic, file civ stats, top up each player's
