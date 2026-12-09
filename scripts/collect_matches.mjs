@@ -69,8 +69,11 @@ const KEEP_DAYS = 35;            // day files older than this are deleted
 const SUMMARY_DAYS = [7, 30];
 const MAX_MATCH_AGE_DAYS = 7;    // a straggler older than this isn't filed into a day file
 // Write budget (R2 free tier: 1M Class A writes/month; the rest of the site
-// uses ~15K/day, the search index ~9.2K of it). History writes get
-// HISTORY_WRITES_PER_DAY, shared out over the day's remaining runs.
+// uses ~10–15K/day, the search index ~9.2K of it). The limit is MONTHLY, so
+// history writes are budgeted by the month (2026-12-09, user's call): each run
+// writes everything due, as long as this month's history writes stay under
+// HISTORY_WRITES_PER_MONTH minus RESERVE_PER_DAY for every day still to come
+// (so a backlog clears at once, but the month's last days are never starved).
 //
 // Pending store (2026-12-09): every ranked game seen but not yet in the
 // player's archive is kept in PENDING_KEY (compact matches + per-player match
@@ -82,8 +85,8 @@ const MAX_MATCH_AGE_DAYS = 7;    // a straggler older than this isn't filed into
 // archives it writes (plus each player's first time), not ~90K a run.
 const WRITE_MIN_NEW = 10;
 const WRITE_MAX_AGE_H = 120;
-const HISTORY_WRITES_PER_DAY = parseInt(process.env.COLLECT_WRITES_PER_DAY, 10) || 14000;
-const RUNS_PER_DAY = parseInt(process.env.COLLECT_RUNS_PER_DAY, 10) || 24; // only for the first run's share; after that, time since the last run
+const HISTORY_WRITES_PER_MONTH = parseInt(process.env.COLLECT_WRITES_PER_MONTH, 10) || 550000;
+const RESERVE_PER_DAY = parseInt(process.env.COLLECT_RESERVE_PER_DAY, 10) || 10000;
 const FIRST_READS_PER_RUN = parseInt(process.env.COLLECT_FIRST_READS, 10) || 40000; // players never read before (one-time per player)
 const PENDING_KEY = 'civstats/state/pending.json';
 const RM_TYPES = { 6: '1v1', 7: 'team', 8: 'team', 9: 'team' };
@@ -413,7 +416,9 @@ if (!NO_HISTORY) {
   const P = pr.body ? JSON.parse(pr.body) : { v: 1, m: {}, w: {}, s: {}, b: null };
   P.m ||= {}; P.w ||= {}; P.s ||= {};
   const today = dayOf(nowS);
-  if (P.b?.d !== today) P.b = { d: today, n: 0 };
+  const month = today.slice(0, 7);
+  if (P.mo?.m !== month) P.mo = { m: month, n: P.b?.d?.startsWith(month) ? P.b.n : 0 }; // first run: count today's writes so far
+  delete P.b;
   let read = 0, firstReads = 0, wrote = 0, failed = 0, rowsAdded = 0, waiting = 0, overCap = 0, added = 0;
 
   // a) Players never read before: learn what their archive holds (once each),
@@ -459,11 +464,11 @@ if (!NO_HISTORY) {
     else waiting++;
   }
   due.sort((a, b) => (b.noArchive - a.noArchive) || (b.ageH - a.ageH));
-  // This run's share of the daily budget: the hours since the last run's
-  // worth of it (so 24 hourly runs or 2 late ones spend about the same), never
-  // more than what's left today.
-  const sinceH = P.lastRunAt ? Math.min(24, Math.max(0.5, (nowS - P.lastRunAt) / 3600)) : 24 / RUNS_PER_DAY;
-  const allowance = Math.max(0, Math.min(HISTORY_WRITES_PER_DAY - P.b.n, Math.ceil(HISTORY_WRITES_PER_DAY * sinceH / 24)));
+  // This run may write what's left of the month's budget, minus a reserve for
+  // each later day of the month.
+  const d0 = new Date(nowS * 1000);
+  const daysLeft = new Date(Date.UTC(d0.getUTCFullYear(), d0.getUTCMonth() + 1, 0)).getUTCDate() - d0.getUTCDate();
+  const allowance = Math.max(0, HISTORY_WRITES_PER_MONTH - P.mo.n - RESERVE_PER_DAY * daysLeft);
   if (!DRY || PEND_FILE) P.lastRunAt = nowS;
   overCap = Math.max(0, due.length - allowance);
 
@@ -479,7 +484,7 @@ if (!NO_HISTORY) {
       const merged = mergeRows(existing, rows);
       if (merged.length < existing.length) { failed++; return; }
       if (!DRY) await r2Put(`profiles/${pid}.json`, encodeArchive(+pid, merged), ARCHIVE_HEADERS);
-      wrote++; P.b.n++; rowsAdded += merged.length - existing.length;
+      wrote++; P.mo.n++; rowsAdded += merged.length - existing.length;
       P.s[pid] = merged.reduce((a, r) => Math.max(a, r.t || 0), 0);
       delete P.w[pid];
     } catch (e) { failed++; if (failed <= 5) console.error(`  history ${pid}: ${e.message}`); }
@@ -490,7 +495,7 @@ if (!NO_HISTORY) {
   for (const ids of Object.values(P.w)) for (const id of ids) keep.add(String(id));
   for (const id of Object.keys(P.m)) if (!keep.has(id)) delete P.m[id];
   const waitGames = [...keep].length;
-  console.log(`History: ${added} new games into the store (${notSafe.size} players not read yet, owed again); ${read} archives read (${firstReads} first-time), ${wrote} ${DRY ? 'would be written' : 'written'} (+${rowsAdded} games, ${P.b.n}/${HISTORY_WRITES_PER_DAY} today), ${overCap} due but over this run's share (${allowance}), ${waiting} waiting for more games; store holds ${Object.keys(P.w).length} players / ${waitGames} games; ${failed} failed`);
+  console.log(`History: ${added} new games into the store (${notSafe.size} players not read yet, owed again); ${read} archives read (${firstReads} first-time), ${wrote} ${DRY ? 'would be written' : 'written'} (+${rowsAdded} games, ${P.mo.n}/${HISTORY_WRITES_PER_MONTH} this month), ${overCap} due but over budget (run allowance ${allowance}), ${waiting} waiting for more games; store holds ${Object.keys(P.w).length} players / ${waitGames} games; ${failed} failed`);
   const body = gz(P);
   console.log(`  pending store ${(body.length / 1048576).toFixed(1)} MB gz`);
   if (PEND_FILE) writeFileSync(PEND_FILE, JSON.stringify(P));
