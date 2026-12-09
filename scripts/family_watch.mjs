@@ -27,7 +27,9 @@ const args = process.argv.slice(2);
 const DRY = args.includes('--dry-run');
 const mi = args.indexOf('--minutes');
 const MINUTES = mi >= 0 ? parseFloat(args[mi + 1]) : (parseFloat(process.env.FAMILY_MINUTES) || 20);
-const RUN_PROBES = parseInt(process.env.FAMILY_RUN_PROBES, 10) || 2500;
+// The live-games Worker starts this every 30 min (GitHub's own cron ran it
+// about twice a day), so 48 runs share the daily cap: 48 x 1,700 = 81,600.
+const RUN_PROBES = parseInt(process.env.FAMILY_RUN_PROBES, 10) || 1700;
 const DAY_CALLS = parseInt(process.env.FAMILY_DAY_CALLS, 10) || 85000; // under Steam's 100K, leaving room for the Worker/other tools
 const PER_SEC = 4;
 const ITER_BUDGET = 160;
@@ -44,6 +46,15 @@ const rosterRes = await r2Get(`${prefix}/roster.bin`);
 if (!rosterRes.body) { console.log('No roster.bin yet (the daily crawl writes it). Nothing to do.'); process.exit(0); }
 const rosterText = rosterRes.body.toString('latin1');
 const rosterCount = Math.floor(rosterText.length / REC);
+// Who is in a game right now, from the live-games Worker's index (2026-12-09):
+// Steam names a borrower's lender only while AoE2 is running, and these
+// accounts certainly have it open — the best possible probes, and they
+// include brand-new accounts that aren't in roster.bin yet. Probed before the
+// roster windows. A game that started <= SURE_S ago means AoE2 is surely
+// running, so "no lender" then means the account owns the game (kept a week).
+const LIVE = process.env.LIVE_WORKER_URL || 'https://live-games.aoe2-rater.workers.dev';
+const SURE_S = 15 * 60;
+const RESOLVE_CALLS = 30;                  // Relic look-ups (100 each) for in-game accounts not in roster.bin
 const stateRes = await r2Get(`${prefix}/state.json`);
 const state = stateRes.body ? JSON.parse(stateRes.body) : { seen: {}, pairs: {}, links: null };
 state.seen ||= {}; state.pairs ||= {};
@@ -114,6 +125,40 @@ const d = {
     return m;
   },
 };
+
+async function loadInGame() {
+  const j = await getJson(`${LIVE}/ingame`);
+  if (!Array.isArray(j?.players)) { console.log('Live in-game list unavailable; roster only.'); return []; }
+  const sidOf = new Map(parseRoster(rosterText));
+  const nowS = Date.now() / 1000;
+  const rows = [], missing = [];
+  for (const [pid, start] of j.players) {
+    const e = state.seen[pid];
+    if (e && e[1] !== 0) continue;                     // known borrower or known owner: nothing to ask
+    const sid = sidOf.get(pid);
+    if (sid) rows.push([pid, sid, start]); else missing.push([pid, start]);
+  }
+  // Accounts not in roster.bin (new to ranked, or not ranked at all): their Steam id via Relic.
+  const startOf = new Map(missing);
+  for (let i = 0, n = 0; i < missing.length && n < RESOLVE_CALLS; i += 100, n++) {
+    const ids = missing.slice(i, i + 100).map(x => x[0]);
+    const r = await getJson(`${RELIC}/community/leaderboard/GetPersonalStat?title=age2&profile_ids=${encodeURIComponent(JSON.stringify(ids))}`);
+    for (const g of r?.statGroups || []) for (const x of g.members || []) {
+      const sid = /^\/steam\/(\d+)$/.exec(x.name || '')?.[1];
+      if (sid && startOf.has(x.profile_id)) rows.push([x.profile_id, sid, startOf.get(x.profile_id)]);
+    }
+  }
+  rows.sort((a, b) => b[2] - a[2]);                    // newest game first: most likely still playing
+  const out = rows.map(([pid, sid, start]) => {
+    const age = Math.max(0, nowS - start), sure = age <= SURE_S;
+    return [pid, sid, sure ? 0.1 + age / SURE_S / 10 : 0.5 + age / 36000, sure];
+  });
+  console.log(`In a game now: ${j.players.length} players, ${out.length} to ask (${out.filter(x => x[3]).length} in a game under ${SURE_S / 60} min old, ${missing.length} needed a Steam-id look-up)`);
+  return out;
+}
+const inGame = await loadInGame();
+const relicLobby = d.lobbyPlayers;
+d.lobbyPlayers = async () => [...(await relicLobby()).map(([pid, sid]) => [pid, sid, 0, true]), ...inGame];
 
 const passIters = Math.ceil(rosterCount / WINDOW);
 let idx = Number.isInteger(state.cursor) ? state.cursor : Math.floor(Math.random() * passIters);
