@@ -125,6 +125,8 @@ if (!Number.isFinite(crawlAt)) crawlAt = nowS;
 // COLLECT_STATE_FILE (testing): read/write the totals from a local file
 // instead of R2 — written even on --dry-run, so runs can be chained.
 const STATE_FILE = process.env.COLLECT_STATE_FILE;
+// COLLECT_STEPS_FILE (testing): also write civstats/steps.json to this local path.
+const STEPS_FILE = process.env.COLLECT_STEPS_FILE;
 const stateRaw = STATE_FILE ? { body: existsSync(STATE_FILE) ? readFileSync(STATE_FILE) : null } : await r2Get(STATE_KEY);
 const prev = stateRaw.body ? (JSON.parse(stateRaw.body).p || {}) : {}; // pid -> [total3|null, total4|null, since]
 const unknownSince = nowS - ACTIVE_WINDOW_H * 3600;
@@ -335,26 +337,56 @@ function addMatch(w, m) {
     }
   }
 }
+// Per-STEP tables (2026-12-08) for civstats/steps.json: the same civ and 1v1
+// matchup counts cut by the match's average pre-game rating in STEP-wide
+// slices, so the page can sum any range a visitor types (rounded to STEP)
+// and show matchups for an ELO band. Kept out of summary.json (~300KB gz for
+// 30 days) so the Civilization Stats tab's first paint doesn't wait on it.
+const STEP = 100;
+function emptySteps() { return { '1v1': {}, team: {}, vs: {} }; }
+function addMatchSteps(s, m) {
+  const mode = RM_TYPES[m.mt];
+  const ratings = m.p.map(x => x[3]).filter(r => typeof r === 'number' && r > 0);
+  if (!ratings.length) return;
+  const i = Math.floor(ratings.reduce((a, b) => a + b, 0) / ratings.length / STEP);
+  const t = s[mode][i] || (s[mode][i] = { n: 0, c: {} });
+  t.n++;
+  const mirror = mode === '1v1' && m.p.length === 2 && m.p[0][0] === m.p[1][0];
+  for (const [civ, , win] of m.p) addPick(t.c, civ, win, mirror);
+  if (mode === '1v1' && m.p.length === 2 && !mirror) {
+    const v = s.vs[i] || (s.vs[i] = {});
+    for (const [a, b] of [[m.p[0], m.p[1]], [m.p[1], m.p[0]]]) {
+      const k = `${a[0]}:${b[0]}`;
+      const e = v[k] || (v[k] = [0, 0]);
+      e[0]++; e[1] += a[2];
+    }
+  }
+}
 // Today's file is still filling up (the crawl runs mid-day UTC), so windows
 // end at yesterday: "last 7 days" means seven complete days.
-const windows = {};
+const windows = {}, stepWindows = {};
 for (const n of SUMMARY_DAYS) {
-  const w = emptyWindow();
+  const w = emptyWindow(), s = emptySteps();
   const used = [];
   for (const [d, ms] of dayFiles) {
     const a = ageDays(d);
     if (a < 1 || a > n) continue;
     used.push(d);
-    for (const m of Object.values(ms)) addMatch(w, m);
+    for (const m of Object.values(ms)) { addMatch(w, m); addMatchSteps(s, m); }
   }
   used.sort();
   windows[`${n}d`] = { from: used[0] || null, to: used.at(-1) || null, days: used.length, ...w };
+  stepWindows[`${n}d`] = { from: used[0] || null, to: used.at(-1) || null, days: used.length, ...s };
 }
 const summary = { v: 1, generatedAt: Date.now(), bands: BANDS.map(([k, lo, hi]) => ({ k, lo, hi: hi >= 1e9 ? null : hi })), windows };
 console.log(`Summary: 7d ${windows['7d'].matches['1v1']} 1v1 + ${windows['7d'].matches.team} team matches over ${windows['7d'].days} days; 30d ${windows['30d'].matches['1v1']} + ${windows['30d'].matches.team} over ${windows['30d'].days} days`);
 { const k = [...matchesById.values()].filter(m => m.mp).length;
   console.log(`Maps: ${k}/${matchesById.size} of this run's matches have a decoded map; 30d window: ${windows['30d'].mapMatches['1v1']} 1v1 + ${windows['30d'].mapMatches.team} team with a map, ${Object.keys(windows['30d'].maps['1v1']).length} 1v1 maps`); }
 if (!DRY) await r2Put('civstats/summary.json', gz(summary), JSON_GZ(1800));
+// Same generatedAt as the summary, so the page can tell the two belong together.
+const steps = { v: 1, generatedAt: summary.generatedAt, step: STEP, windows: stepWindows };
+if (STEPS_FILE) writeFileSync(STEPS_FILE, JSON.stringify(steps));
+if (!DRY) await r2Put('civstats/steps.json', gz(steps), JSON_GZ(1800));
 
 // Old day files
 if (!DRY) for (const d of existingDays) if (ageDays(d) > KEEP_DAYS) { await r2Delete(dayKey(d)); console.log(`  removed old ${d}`); }
