@@ -49,7 +49,7 @@ import { gzipSync } from 'node:zlib';
 import path from 'node:path';
 import { r2Get, r2Put, r2Delete, r2List, pool } from './_lib/r2.mjs';
 import { rowFor, matchDetail, namesFrom, mergeRows, encodeArchive, ARCHIVE_HEADERS, MATCHTYPE_TO_LB, compactMatch, rowFromCompact } from '../lib/history-rows.mjs';
-import { mapFromOptions } from '../lib/match-map.mjs';
+import { mapFromOptions, mapIdFromOptions } from '../lib/match-map.mjs';
 
 const RELIC_BASE = 'https://aoe-api.worldsedgelink.com';
 const ACTIVE_WINDOW_H = 26;      // for players with no saved total
@@ -220,12 +220,17 @@ function absorb(m, names) {
   // now in MAP_STRINGS; its games' Relic mapname said Arabia, Cliffbound…).
   // Id 0 is only seen on 2020-2023 games. What still doesn't decode keeps the
   // raw `mapname` as `mn` and stays out of map stats.
+  // (2026-12-09) The ranked pool rotates weekly, so a patch can bring a map
+  // whose id isn't in MAP_STRINGS yet: such games also keep the raw id as
+  // `mi`, and the summary counts them per id (`unknownMaps`) so the gap shows.
   const mp = mapFromOptions(m.options);
+  const mi = mp ? null : mapIdFromOptions(m.options);
   const mn = !mp && typeof m.mapname === 'string' ? m.mapname.slice(0, 40) : null;
   matchesById.set(m.id, {
     t: m.startgametime, mt: m.matchtype_id,
     p: mem.map(x => [x.civilization_id, x.teamid, x.outcome === 1 ? 1 : 0, x.oldrating ?? null]),
     ...(mp ? { mp } : mn ? { mn } : {}),
+    ...(mi ? { mi } : {}),
   });
 }
 // Covered = every owed game already seen. Unknown players can't be: only
@@ -314,6 +319,9 @@ function emptyWindow() {
   // before maps were stored can say how much of it they cover.
   w.maps = { '1v1': {}, team: {} };
   w.mapMatches = { '1v1': 0, team: 0 };
+  // Games whose map id decoded but isn't in MAP_STRINGS: id -> games, plus
+  // Relic's (unreliable) mapname seen most for it, as a hint for the table.
+  w.unknownMaps = { '1v1': {}, team: {} };
   return w;
 }
 function addPick(tbl, civ, win, mirror) {
@@ -321,7 +329,7 @@ function addPick(tbl, civ, win, mirror) {
   e[0]++; e[1] += win;
   if (!mirror) { e[2]++; e[3] += win; }
 }
-function addMatch(w, m) {
+function addMatch(w, m, day) {
   const mode = RM_TYPES[m.mt];
   const ratings = m.p.map(x => x[3]).filter(r => typeof r === 'number' && r > 0);
   const avg = ratings.length ? ratings.reduce((a, b) => a + b, 0) / ratings.length : null;
@@ -340,7 +348,15 @@ function addMatch(w, m) {
     w.mapMatches[mode]++;
     const e = w.maps[mode][m.mp] || (w.maps[mode][m.mp] = { g: 0, c: {} });
     e.g++;
+    // First/last UTC day the map was played in this window: maps rotate in
+    // and out of the ranked pool, so the page can tell which are current.
+    if (day) { if (!e.first || day < e.first) e.first = day; if (!e.last || day > e.last) e.last = day; }
     for (const [civ, , win] of m.p) addPick(e.c, civ, win, mirror);
+  }
+  else if (m.mi) {
+    const u = w.unknownMaps[mode][m.mi] || (w.unknownMaps[mode][m.mi] = { g: 0, mn: {} });
+    u.g++;
+    if (m.mn) u.mn[m.mn] = (u.mn[m.mn] || 0) + 1;
   }
   if (mode === '1v1' && m.p.length === 2 && !mirror) {
     for (const [a, b] of [[m.p[0], m.p[1]], [m.p[1], m.p[0]]]) {
@@ -385,16 +401,24 @@ for (const n of SUMMARY_DAYS) {
     const a = ageDays(d);
     if (a < 1 || a > n) continue;
     used.push(d);
-    for (const m of Object.values(ms)) { addMatch(w, m); addMatchSteps(s, m); }
+    for (const m of Object.values(ms)) { addMatch(w, m, d); addMatchSteps(s, m); }
   }
   used.sort();
+  // Keep only the top Relic mapname per unknown id.
+  for (const mode of ['1v1', 'team']) for (const u of Object.values(w.unknownMaps[mode])) {
+    u.mn = Object.entries(u.mn).sort((a, b) => b[1] - a[1])[0]?.[0] || null;
+  }
   windows[`${n}d`] = { from: used[0] || null, to: used.at(-1) || null, days: used.length, ...w };
   stepWindows[`${n}d`] = { from: used[0] || null, to: used.at(-1) || null, days: used.length, ...s };
 }
 const summary = { v: 1, generatedAt: Date.now(), bands: BANDS.map(([k, lo, hi]) => ({ k, lo, hi: hi >= 1e9 ? null : hi })), windows };
 console.log(`Summary: 7d ${windows['7d'].matches['1v1']} 1v1 + ${windows['7d'].matches.team} team matches over ${windows['7d'].days} days; 30d ${windows['30d'].matches['1v1']} + ${windows['30d'].matches.team} over ${windows['30d'].days} days`);
 { const k = [...matchesById.values()].filter(m => m.mp).length;
-  console.log(`Maps: ${k}/${matchesById.size} of this run's matches have a decoded map; 30d window: ${windows['30d'].mapMatches['1v1']} 1v1 + ${windows['30d'].mapMatches.team} team with a map, ${Object.keys(windows['30d'].maps['1v1']).length} 1v1 maps`); }
+  console.log(`Maps: ${k}/${matchesById.size} of this run's matches have a decoded map; 30d window: ${windows['30d'].mapMatches['1v1']} 1v1 + ${windows['30d'].mapMatches.team} team with a map, ${Object.keys(windows['30d'].maps['1v1']).length} 1v1 maps`);
+  for (const mode of ['1v1', 'team']) {
+    const u = Object.entries(windows['7d'].unknownMaps[mode]);
+    if (u.length) console.log(`::warning::${mode}: ${u.reduce((a, [, x]) => a + x.g, 0)} games in 7d on map ids missing from MAP_STRINGS: ${u.map(([id, x]) => `${id} (${x.g}, Relic says ${x.mn})`).join(', ')} -- add them to lib/match-map.mjs`);
+  } }
 if (!DRY) await r2Put('civstats/summary.json', gz(summary), JSON_GZ(1800));
 // Same generatedAt as the summary, so the page can tell the two belong together.
 const steps = { v: 1, generatedAt: summary.generatedAt, step: STEP, windows: stepWindows };
