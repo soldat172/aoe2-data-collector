@@ -67,16 +67,26 @@ async function signed(method, key, { body = '', headers = {}, query = {} } = {})
   return fetch(`${C.R2_ENDPOINT}${canonicalUri}${qs ? '?' + qs : ''}`, { method, headers: send, body: method === 'GET' || method === 'HEAD' ? undefined : body });
 }
 
+// R2 answers the odd request with HTTP 500 "InternalError … Please try
+// again", sometimes for several seconds in a row: on 2026-12-10 two runs died
+// on one after the old 4 tries (~7 s of waiting). 6 tries waits 1+2+4+8+16 =
+// 31 s, which is cheap next to a run that has to start over.
+const R2_TRIES = 6;
 async function withRetry(fn, what) {
   for (let attempt = 1; ; attempt++) {
+    let why;
     try {
       const r = await fn();
       if (r.ok || r.status === 404 || (r.status < 500 && r.status !== 429)) return r;
-      if (attempt >= 4) return r;
+      if (attempt >= R2_TRIES) return r;
+      why = `HTTP ${r.status}`;
     } catch (e) {
-      if (attempt >= 4) throw new Error(`${what}: ${e.message}`);
+      if (attempt >= R2_TRIES) throw new Error(`${what}: ${e.message}`);
+      why = e.message;
     }
-    await new Promise(res => setTimeout(res, 500 * 2 ** attempt));
+    const wait = 500 * 2 ** attempt;
+    console.error(`  ! R2 ${what}: ${why} — retry ${attempt}/${R2_TRIES - 1} in ${wait / 1000}s`);
+    await new Promise(res => setTimeout(res, wait));
   }
 }
 
